@@ -90,8 +90,19 @@ static int xz_content_size(FILE *f, uint64_t *size) {
   int64_t file_size = fs_stream_size(f);
   lzma_stream strm = LZMA_STREAM_INIT;
   lzma_index *index = NULL;
-  if (file_size < 0 || lzma_file_info_decoder(&strm, &index, UINT64_MAX,
-                                              (uint64_t)file_size) != LZMA_OK) {
+  if (file_size < 0) {
+    return -1;
+  }
+  // liblzma preallocates whatever record count an index claims, so capped at
+  // what a file this size could hold: >= 32 bytes per stream, >= 2 per record;
+  // each stream's index is checked against the earlier ones' usage plus its own
+  uint64_t streams = (uint64_t)file_size / 32 + 1;
+  uint64_t records = (uint64_t)file_size / 2;
+  uint64_t combined = lzma_index_memusage(streams, records);
+  uint64_t one = lzma_index_memusage(1, records);
+  uint64_t memlimit = combined > UINT64_MAX - one ? UINT64_MAX : combined + one;
+  if (lzma_file_info_decoder(&strm, &index, memlimit, (uint64_t)file_size) !=
+      LZMA_OK) {
     return -1;
   }
 
@@ -105,8 +116,9 @@ static int xz_content_size(FILE *f, uint64_t *size) {
     ret = lzma_code(&strm, LZMA_RUN);
     if (ret == LZMA_SEEK_NEEDED) {
       strm.avail_in = 0;
-      ret = fs_fseek(f, (int64_t)strm.seek_pos, SEEK_SET) == 0 ? LZMA_OK
-                                                               : LZMA_DATA_ERROR;
+      ret = fs_fseek(f, (int64_t)strm.seek_pos, SEEK_SET) == 0
+                ? LZMA_OK
+                : LZMA_DATA_ERROR;
     }
   }
 
@@ -153,9 +165,8 @@ static int64_t zstd_skip_blocks(FILE *f, int64_t pos, int64_t end) {
 
 // Adds the content size of the frame whose first `got` bytes are `header` to
 // `size`, returning the offset past it, or -1
-typedef int64_t (*FrameWalker)(FILE *f, const unsigned char *header,
-                               size_t got, int64_t pos, int64_t end,
-                               uint64_t *size);
+typedef int64_t (*FrameWalker)(FILE *f, const unsigned char *header, size_t got,
+                               int64_t pos, int64_t end, uint64_t *size);
 
 static int64_t zstd_frame(FILE *f, const unsigned char *header, size_t got,
                           int64_t pos, int64_t end, uint64_t *size) {
@@ -209,7 +220,8 @@ static int64_t lz4_frame(FILE *f, const unsigned char *header, size_t got,
   }
   *size += frame;
 
-  int64_t checksum = flg & LZ4_FLG_BLOCK_CHECKSUM ? LZ4F_BLOCK_CHECKSUM_SIZE : 0;
+  int64_t checksum =
+      flg & LZ4_FLG_BLOCK_CHECKSUM ? LZ4F_BLOCK_CHECKSUM_SIZE : 0;
   pos += (int64_t)header_size;
   for (;;) {
     unsigned char block[LZ4F_BLOCK_HEADER_SIZE];
